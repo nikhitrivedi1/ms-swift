@@ -34,6 +34,9 @@ class Seq2SeqTrainer(SwiftMixin, DataLoaderMixin, HfSeq2SeqTrainer):
     args: Seq2SeqTrainingArguments
     _t_last_step_end: float = 0.0
     _timing_file = None
+    _t_last_optimizer_step = None
+    _t_last_optimizer_step_end = None
+    _optimizer_patched: bool = False
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -249,13 +252,49 @@ class Seq2SeqTrainer(SwiftMixin, DataLoaderMixin, HfSeq2SeqTrainer):
             self._compute_acc(outputs, labels, cu_seqlens=cu_seqlens)
         return (loss, outputs) if return_outputs else loss
 
-    def training_step(self, model, inputs, *args, **kwargs):
-        _t_start = time.time()
-        _data_load = (_t_start - self._t_last_step_end) if self._t_last_step_end > 0 else None
+    def _patch_optimizer_step(self):
+        _orig_opt_step = self.optimizer.step
 
+        def _timed_opt_step(*args, **kwargs):
+            _sync()
+            _t0 = time.time()
+            result = _orig_opt_step(*args, **kwargs)
+            _sync()
+            _t_end = time.time()
+            self._t_last_optimizer_step = _t_end - _t0
+            self._t_last_optimizer_step_end = _t_end
+            return result
+
+        self.optimizer.step = _timed_opt_step
+
+    def training_step(self, model, inputs, *args, **kwargs):
+        # Patch optimizer.step lazily — must happen after accelerate.prepare() wraps it
+        if not self._optimizer_patched:
+            self._patch_optimizer_step()
+            self._optimizer_patched = True
+
+        _t_start = time.time()
+
+        # data_load_s: if optimizer fired between the last step and now, measure from
+        # when the optimizer finished (not from step end) so optimizer time isn't folded in
+        _t_opt_end = self._t_last_optimizer_step_end
+        if self._t_last_step_end > 0:
+            if _t_opt_end is not None and _t_opt_end > self._t_last_step_end:
+                _data_load = _t_start - _t_opt_end
+            else:
+                _data_load = _t_start - self._t_last_step_end
+        else:
+            _data_load = None
+
+        # Capture optimizer timing from previous accumulation boundary (null on non-boundary steps)
+        _optimizer_step_s = self._t_last_optimizer_step
+
+        # Reset per-step slots
         self._t_device_transfer = None
         self._t_forward = None
         self._t_backward = None
+        self._t_last_optimizer_step = None
+        self._t_last_optimizer_step_end = None
         self.template._t_visual_encode = 0.0
         self.template._image_patch_counts = []
 
@@ -289,6 +328,7 @@ class Seq2SeqTrainer(SwiftMixin, DataLoaderMixin, HfSeq2SeqTrainer):
             'visual_encode_s': round(visual_s, 6),
             'llm_forward_s': llm_fwd_s,
             'backward_s': round(self._t_backward, 6) if self._t_backward is not None else None,
+            'optimizer_step_s': round(_optimizer_step_s, 6) if _optimizer_step_s is not None else None,
             'image_patch_counts': getattr(self.template, '_image_patch_counts', []),
         }
         if self._timing_file:
