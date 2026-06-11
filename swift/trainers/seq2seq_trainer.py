@@ -1,7 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 # Part of the implementation is borrowed from huggingface/transformers.
 import inspect
+import json
 import os
+import time
 import torch
 import torch.distributed as dist
 from contextlib import contextmanager, nullcontext
@@ -23,8 +25,15 @@ from .utils import per_token_loss_func, per_token_loss_func_sp
 logger = get_logger()
 
 
+def _sync():
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+
 class Seq2SeqTrainer(SwiftMixin, DataLoaderMixin, HfSeq2SeqTrainer):
     args: Seq2SeqTrainingArguments
+    _t_last_step_end: float = 0.0
+    _timing_file = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -33,6 +42,7 @@ class Seq2SeqTrainer(SwiftMixin, DataLoaderMixin, HfSeq2SeqTrainer):
             self.infer_engine = TransformersEngine(
                 self.model, template=self.template, max_batch_size=self.args.per_device_eval_batch_size)
         self.jsonl_writer = JsonlWriter(os.path.join(self.args.output_dir, 'predict.jsonl'))
+        self._timing_file = open(os.path.join(self.args.output_dir, 'timing_probes.jsonl'), 'a')
 
     @staticmethod
     def _predict_data_collator(batch):
@@ -98,7 +108,11 @@ class Seq2SeqTrainer(SwiftMixin, DataLoaderMixin, HfSeq2SeqTrainer):
 
     def _prepare_inputs(self, inputs):
         args = self.args
+        _sync()
+        _t0 = time.time()
         inputs = super()._prepare_inputs(inputs)
+        _sync()
+        self._t_device_transfer = time.time() - _t0
         if self.template.sequence_parallel_size > 1:
             sequence_parallel.prepare_inputs(inputs)
 
@@ -136,7 +150,11 @@ class Seq2SeqTrainer(SwiftMixin, DataLoaderMixin, HfSeq2SeqTrainer):
                 logger.warning_once('The cross_entropy loss function defined in Liger Kernel will not '
                                     'take effect, potentially leading to increased GPU memory consumption.')
             labels = inputs.pop('labels')
+        _sync()
+        _t_fwd = time.time()
         outputs = model(**inputs)
+        _sync()
+        self._t_forward = time.time() - _t_fwd
         mode = 'train' if self.model.training else 'eval'
         if getattr(outputs, 'aux_loss', None) is not None:
             self.custom_metrics[mode]['aux_loss'].update(outputs.aux_loss)
@@ -232,5 +250,53 @@ class Seq2SeqTrainer(SwiftMixin, DataLoaderMixin, HfSeq2SeqTrainer):
         return (loss, outputs) if return_outputs else loss
 
     def training_step(self, model, inputs, *args, **kwargs):
-        with self.template.forward_context(self.model, inputs):
-            return super().training_step(model, inputs, *args, **kwargs)
+        _t_start = time.time()
+        _data_load = (_t_start - self._t_last_step_end) if self._t_last_step_end > 0 else None
+
+        self._t_device_transfer = None
+        self._t_forward = None
+        self._t_backward = None
+        self.template._t_visual_encode = 0.0
+        self.template._image_patch_counts = []
+
+        _orig_bw = self.accelerator.backward
+
+        def _timed_bw(loss, **bw_kw):
+            _sync()
+            _t0 = time.time()
+            result = _orig_bw(loss, **bw_kw)
+            _sync()
+            self._t_backward = time.time() - _t0
+            return result
+
+        self.accelerator.backward = _timed_bw
+        try:
+            with self.template.forward_context(self.model, inputs):
+                out = super().training_step(model, inputs, *args, **kwargs)
+        finally:
+            self.accelerator.backward = _orig_bw
+            self._t_last_step_end = time.time()
+
+        visual_s = getattr(self.template, '_t_visual_encode', 0.0) or 0.0
+        fwd_s = self._t_forward
+        llm_fwd_s = round(fwd_s - visual_s, 6) if fwd_s is not None else None
+
+        record = {
+            'step': self.state.global_step,
+            'data_load_s': round(_data_load, 6) if _data_load is not None else None,
+            'device_transfer_s': round(self._t_device_transfer, 6) if self._t_device_transfer is not None else None,
+            'forward_s': round(fwd_s, 6) if fwd_s is not None else None,
+            'visual_encode_s': round(visual_s, 6),
+            'llm_forward_s': llm_fwd_s,
+            'backward_s': round(self._t_backward, 6) if self._t_backward is not None else None,
+            'image_patch_counts': getattr(self.template, '_image_patch_counts', []),
+        }
+        if self._timing_file:
+            self._timing_file.write(json.dumps(record) + '\n')
+            self._timing_file.flush()
+        logger.info(f'[TIMING] {record}')
+        return out
+
+    def __del__(self):
+        if getattr(self, '_timing_file', None):
+            self._timing_file.close()

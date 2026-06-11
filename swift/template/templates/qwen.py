@@ -433,13 +433,31 @@ class Qwen2VLTemplate(Template):
     def _post_encode(self, model, inputs: Dict[str, Any]) -> Dict[str, Any]:
         if not self.is_training:
             return inputs
+
+        import time as _time
+        import torch as _torch
+
+        image_grid_thw = inputs.get('image_grid_thw')
+        self._image_patch_counts = (
+            [int(t * h * w) for t, h, w in image_grid_thw.tolist()]
+            if image_grid_thw is not None else []
+        )
+
         input_ids = inputs['input_ids']
         base_model = self.get_base_model(model)
         if hasattr(base_model.model, 'embed_tokens'):
             inputs_embeds = base_model.model.embed_tokens(input_ids)
         else:
             inputs_embeds = base_model.model.language_model.embed_tokens(input_ids)
+
+        if _torch.cuda.is_available():
+            _torch.cuda.synchronize()
+        _t_vis = _time.time()
         inputs_embeds = self._get_inputs_embeds_hf(inputs_embeds, inputs, model.visual, self.processor, model.config)
+        if _torch.cuda.is_available():
+            _torch.cuda.synchronize()
+        self._t_visual_encode = _time.time() - _t_vis
+
         return {'inputs_embeds': inputs_embeds}
 
     def _data_collator_mm_data(self, batch: List[Dict[str, Any]]) -> Dict[str, Any]:
